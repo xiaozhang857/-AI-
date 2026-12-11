@@ -1,0 +1,298 @@
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+
+_DEFAULT_LOG_LEVEL = "INFO"
+_DEFAULT_LOG_FILE = ".kama/data/logs/kama.log"
+_DEFAULT_LOG_FORMAT = "text"
+_DEFAULT_CONFIG_PATH = ".kama/config.toml"
+_DEFAULT_MAX_STEPS = 20
+_DEFAULT_MODEL = "claude-sonnet-4-6"
+_DEFAULT_TRACE_FILE = ".kama/data/traces/trace.jsonl"
+
+
+@dataclass
+class LoggingConfig:
+    level: str = _DEFAULT_LOG_LEVEL
+    file: str = _DEFAULT_LOG_FILE
+    format: str = _DEFAULT_LOG_FORMAT  # "text" | "json"
+
+
+@dataclass
+class AgentConfig:
+    max_steps: int = _DEFAULT_MAX_STEPS
+
+
+@dataclass
+class LlmConfig:
+    default_model: str = _DEFAULT_MODEL
+    router: str = "static"  # "static" | "rule_based" (S4) | "cost_budget" (S6)
+
+
+@dataclass
+class TraceConfig:
+    enabled: bool = True
+    file: str = _DEFAULT_TRACE_FILE
+    include_llm_payload: bool = True  # false 时 LLM 记录只保留摘要
+
+
+@dataclass
+class PermissionConfig:
+    timeout_s: float = 60.0  # 审批超时秒数；0 表示不超时
+
+
+@dataclass
+class CompactionConfig:
+    auto_threshold: float = 0.0    # context_pct 触发自动压缩的阈值（0 表示禁用，推荐用手动 /compact）
+    tool_result_limit: int = 8_000  # tool_result 截断触发字符数
+    tool_result_keep: int = 4_000   # 截断后保留的前缀字符数
+
+
+@dataclass
+class KamaConfig:
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
+    agent: AgentConfig = field(default_factory=AgentConfig)
+    llm: LlmConfig = field(default_factory=LlmConfig)
+    trace: TraceConfig = field(default_factory=TraceConfig)
+    permission: PermissionConfig = field(default_factory=PermissionConfig)
+    compaction: CompactionConfig = field(default_factory=CompactionConfig)
+
+
+# 构建并返回运行时配置：默认值 → TOML → .env → 系统环境变量（后者优先级最高）
+def get_config() -> KamaConfig:
+    config = KamaConfig()
+
+    # .env 必须在读取 KAMA_CONFIG 之前加载，以便 .env 中的 KAMA_CONFIG 能影响 TOML 路径
+    load_dotenv(".env", override=False)
+
+    config_path = Path(os.environ.get("KAMA_CONFIG", _DEFAULT_CONFIG_PATH)).expanduser()
+
+    if config_path.exists():
+        try:
+            with open(config_path, "rb") as f:
+                data = tomllib.load(f)
+        except tomllib.TOMLDecodeError as e:
+            raise SystemExit(f"Config parse error ({config_path}): {e}") from e
+        _apply_toml(config, data)
+
+    _apply_env(config)
+    return config
+
+
+# 将已解析的 TOML 根表写入 config；未知小节或类型错误时退出进程
+def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
+    unknown = set(data.keys()) - {"logging", "agent", "llm", "trace", "permission", "compaction"}
+    if unknown:
+        raise SystemExit(f"Unknown top-level config keys: {', '.join(sorted(unknown))}")
+
+    if "logging" in data:
+        log = data["logging"]
+        if not isinstance(log, dict):
+            raise SystemExit("Config error: [logging] must be a table")
+        unknown_log: set[str] = set(log.keys()) - {"level", "file", "format"}
+        if unknown_log:
+            raise SystemExit(f"Unknown [logging] keys: {', '.join(sorted(unknown_log))}")
+        for key in ("level", "file", "format"):
+            if key in log:
+                val = log[key]
+                if not isinstance(val, str):
+                    raise SystemExit(f"Config error: logging.{key} must be a string")
+                setattr(config.logging, key, val)
+
+    if "agent" in data:
+        agent = data["agent"]
+        if not isinstance(agent, dict):
+            raise SystemExit("Config error: [agent] must be a table")
+        unknown_agent: set[str] = set(agent.keys()) - {"max_steps"}
+        if unknown_agent:
+            raise SystemExit(f"Unknown [agent] keys: {', '.join(sorted(unknown_agent))}")
+        if "max_steps" in agent:
+            val = agent["max_steps"]
+            if not isinstance(val, int) or val <= 0:
+                raise SystemExit("Config error: agent.max_steps must be a positive integer")
+            config.agent.max_steps = val
+
+    if "llm" in data:
+        llm = data["llm"]
+        if not isinstance(llm, dict):
+            raise SystemExit("Config error: [llm] must be a table")
+        unknown_llm: set[str] = set(llm.keys()) - {"default_model", "router"}
+        if unknown_llm:
+            raise SystemExit(f"Unknown [llm] keys: {', '.join(sorted(unknown_llm))}")
+        if "default_model" in llm:
+            val = llm["default_model"]
+            if not isinstance(val, str):
+                raise SystemExit("Config error: llm.default_model must be a string")
+            config.llm.default_model = val
+        if "router" in llm:
+            val = llm["router"]
+            if not isinstance(val, str):
+                raise SystemExit("Config error: llm.router must be a string")
+            config.llm.router = val
+
+    if "trace" in data:
+        trace = data["trace"]
+        if not isinstance(trace, dict):
+            raise SystemExit("Config error: [trace] must be a table")
+        unknown_trace: set[str] = set(trace.keys()) - {"enabled", "file", "include_llm_payload"}
+        if unknown_trace:
+            raise SystemExit(f"Unknown [trace] keys: {', '.join(sorted(unknown_trace))}")
+        if "enabled" in trace:
+            val = trace["enabled"]
+            if not isinstance(val, bool):
+                raise SystemExit("Config error: trace.enabled must be a boolean")
+            config.trace.enabled = val
+        if "file" in trace:
+            val = trace["file"]
+            if not isinstance(val, str):
+                raise SystemExit("Config error: trace.file must be a string")
+            config.trace.file = val
+        if "include_llm_payload" in trace:
+            val = trace["include_llm_payload"]
+            if not isinstance(val, bool):
+                raise SystemExit("Config error: trace.include_llm_payload must be a boolean")
+            config.trace.include_llm_payload = val
+
+    if "permission" in data:
+        perm = data["permission"]
+        if not isinstance(perm, dict):
+            raise SystemExit("Config error: [permission] must be a table")
+        unknown_perm: set[str] = set(perm.keys()) - {"timeout_s"}
+        if unknown_perm:
+            raise SystemExit(f"Unknown [permission] keys: {', '.join(sorted(unknown_perm))}")
+        if "timeout_s" in perm:
+            val = perm["timeout_s"]
+            if not isinstance(val, (int, float)) or val < 0:
+                raise SystemExit("Config error: permission.timeout_s must be a non-negative number")
+            config.permission.timeout_s = float(val)
+
+    if "compaction" in data:
+        comp = data["compaction"]
+        if not isinstance(comp, dict):
+            raise SystemExit("Config error: [compaction] must be a table")
+        unknown_comp: set[str] = set(comp.keys()) - {"auto_threshold", "tool_result_limit", "tool_result_keep"}
+        if unknown_comp:
+            raise SystemExit(f"Unknown [compaction] keys: {', '.join(sorted(unknown_comp))}")
+        if "auto_threshold" in comp:
+            val = comp["auto_threshold"]
+            if not isinstance(val, (int, float)) or not (0.0 <= val <= 1.0):
+                raise SystemExit("Config error: compaction.auto_threshold must be between 0 and 1")
+            config.compaction.auto_threshold = float(val)
+        if "tool_result_limit" in comp:
+            val = comp["tool_result_limit"]
+            if not isinstance(val, int) or val <= 0:
+                raise SystemExit("Config error: compaction.tool_result_limit must be a positive integer")
+            config.compaction.tool_result_limit = val
+        if "tool_result_keep" in comp:
+            val = comp["tool_result_keep"]
+            if not isinstance(val, int) or val <= 0:
+                raise SystemExit("Config error: compaction.tool_result_keep must be a positive integer")
+            config.compaction.tool_result_keep = val
+
+
+# 用 KAMA_* 环境变量覆盖 config 中对应字段（若变量已设置）
+def _apply_env(config: KamaConfig) -> None:
+    log_level = os.environ.get("KAMA_LOG_LEVEL")
+    if log_level is not None:
+        config.logging.level = log_level
+
+    log_file = os.environ.get("KAMA_LOG_FILE")
+    if log_file is not None:
+        config.logging.file = log_file
+
+    log_format = os.environ.get("KAMA_LOG_FORMAT")
+    if log_format is not None:
+        config.logging.format = log_format
+
+    max_steps_str = os.environ.get("KAMA_MAX_STEPS")
+    if max_steps_str is not None:
+        try:
+            val = int(max_steps_str)
+            if val <= 0:
+                raise SystemExit(
+                    "Config error: KAMA_MAX_STEPS must be a positive integer,"
+                    f" got: {max_steps_str!r}"
+                )
+            config.agent.max_steps = val
+        except ValueError:
+            raise SystemExit(
+                f"Config error: KAMA_MAX_STEPS must be an integer, got: {max_steps_str!r}"
+            )
+
+    default_model = os.environ.get("KAMA_LLM_DEFAULT_MODEL")
+    if default_model is not None:
+        config.llm.default_model = default_model
+
+    trace_enabled = os.environ.get("KAMA_TRACE_ENABLED")
+    if trace_enabled is not None:
+        config.trace.enabled = trace_enabled.lower() not in ("0", "false", "no")
+
+    trace_file = os.environ.get("KAMA_TRACE_FILE")
+    if trace_file is not None:
+        config.trace.file = trace_file
+
+    trace_payload = os.environ.get("KAMA_TRACE_INCLUDE_LLM_PAYLOAD")
+    if trace_payload is not None:
+        config.trace.include_llm_payload = trace_payload.lower() not in ("0", "false", "no")
+
+    perm_timeout = os.environ.get("KAMA_PERMISSION_TIMEOUT_S")
+    if perm_timeout is not None:
+        try:
+            perm_timeout_val = float(perm_timeout)
+            if perm_timeout_val < 0:
+                raise SystemExit(
+                    f"Config error: KAMA_PERMISSION_TIMEOUT_S must be >= 0, got: {perm_timeout!r}"
+                )
+            config.permission.timeout_s = perm_timeout_val
+        except ValueError:
+            raise SystemExit(
+                f"Config error: KAMA_PERMISSION_TIMEOUT_S must be a number, got: {perm_timeout!r}"
+            )
+
+    compact_threshold = os.environ.get("KAMA_COMPACT_THRESHOLD")
+    if compact_threshold is not None:
+        try:
+            compact_threshold_val = float(compact_threshold)
+            if not (0.0 <= compact_threshold_val <= 1.0):
+                raise SystemExit(
+                    f"Config error: KAMA_COMPACT_THRESHOLD must be between 0 and 1, got: {compact_threshold!r}"
+                )
+            config.compaction.auto_threshold = compact_threshold_val
+        except ValueError:
+            raise SystemExit(
+                f"Config error: KAMA_COMPACT_THRESHOLD must be a number, got: {compact_threshold!r}"
+            )
+
+    compact_tool_limit = os.environ.get("KAMA_COMPACT_TOOL_LIMIT")
+    if compact_tool_limit is not None:
+        try:
+            compact_tool_limit_val = int(compact_tool_limit)
+            if compact_tool_limit_val <= 0:
+                raise SystemExit(
+                    f"Config error: KAMA_COMPACT_TOOL_LIMIT must be a positive integer, got: {compact_tool_limit!r}"
+                )
+            config.compaction.tool_result_limit = compact_tool_limit_val
+        except ValueError:
+            raise SystemExit(
+                f"Config error: KAMA_COMPACT_TOOL_LIMIT must be an integer, got: {compact_tool_limit!r}"
+            )
+
+    compact_tool_keep = os.environ.get("KAMA_COMPACT_TOOL_KEEP")
+    if compact_tool_keep is not None:
+        try:
+            compact_tool_keep_val = int(compact_tool_keep)
+            if compact_tool_keep_val <= 0:
+                raise SystemExit(
+                    f"Config error: KAMA_COMPACT_TOOL_KEEP must be a positive integer, got: {compact_tool_keep!r}"
+                )
+            config.compaction.tool_result_keep = compact_tool_keep_val
+        except ValueError:
+            raise SystemExit(
+                f"Config error: KAMA_COMPACT_TOOL_KEEP must be an integer, got: {compact_tool_keep!r}"
+            )

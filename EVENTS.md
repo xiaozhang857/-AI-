@@ -1,0 +1,13 @@
+# 运行事件与追踪记录
+
+每个 run 的 `events.jsonl` 由进程内事件总线写入，单行是一个 UTF-8 JSON 对象。
+
+| 类型 | 含义 |
+|---|---|
+| `run.started`、`run.finished` | 运行边界、状态与错误原因 |
+| `step.started`、`step.finished` | Agent 的一个执行步骤 |
+| `llm.model_selected`、`llm.token`、`llm.usage` | 模型、流式片段和用量 |
+| `tool.call_started`、`tool.call_finished`、`tool.call_failed` | 工具参数、结果和失败信息 |
+| `permission.requested`、`permission.granted`、`permission.denied` | 审批请求和结果，超时时 decision 为 timeout |
+
+会话及分支事件写入 `traces/trace.jsonl` 的 event 层。分支事件 `session.branched` 包含 session_id、parent_id 和 ts。追踪还保留 llm 层记录，旧 IPC 追踪可使用 trace 命令读取已存在的文件。
