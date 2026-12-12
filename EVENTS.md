@@ -11,3 +11,5 @@
 | `permission.requested`、`permission.granted`、`permission.denied` | 审批请求和结果，超时时 decision 为 timeout |
 
 会话及分支事件写入 `traces/trace.jsonl` 的 event 层。分支事件 `session.branched` 包含 session_id、parent_id 和 ts。追踪还保留 llm 层记录，旧 IPC 追踪可使用 trace 命令读取已存在的文件。
+
+工具只在 read_file 或 list_dir 遇到 Windows 文件共享或锁定冲突时自动重试一次。此时 tool.call_failed 的 error_class 为 temporary_lock，attempt 从 1 递增到 2。写文件、保存笔记和 PowerShell 失败直接返回，操作可能已经产生部分结果。

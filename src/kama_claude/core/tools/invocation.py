@@ -25,9 +25,11 @@ if TYPE_CHECKING:
     from kama_claude.core.permissions.manager import PermissionManager
 
 _DEFAULT_TIMEOUT: float = 120.0
-_MAX_RETRIES: int = 2
-_RETRY_BASE_S: float = 2.0  # backoff base; tests can monkeypatch to 0
-_RETRYABLE: frozenset[str] = frozenset({"runtime_error", "rate_limited"})
+_RETRY_DELAY_S = 0.5
+_READ_ONLY_TOOLS = {"read_file", "list_dir"}
+_MUTATING_TOOLS = {"write_file", "note_save", "powershell"}
+_WINDOWS_LOCK_ERRORS = {32, 33}  # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+_CHECK_STATE = "The operation may have partly completed. Check its effects before retrying."
 
 
 def _now() -> str:
@@ -60,7 +62,7 @@ async def _fail(
     return ToolResult(content=error_message, is_error=True, error_type=error_class)
 
 
-# 校验参数、检查权限、限时调用工具、发布进度事件，失败时指数退避重试，返回 ToolResult（不抛异常）
+# 校验参数、检查权限、限时调用工具、发布进度事件，仅在只读工具遇到临时文件占用时重试，返回 ToolResult（不抛异常）
 async def invoke_tool(
     registry: ToolRegistry,
     tool_call: ToolCallBlock,
@@ -143,69 +145,40 @@ async def invoke_tool(
                 elapsed(),
             )
 
-    for attempt in range(1, _MAX_RETRIES + 2):
-        error_class: str | None = None
-        error_message: str | None = None
-
+    for attempt in (1, 2):
         try:
-            result = await asyncio.wait_for(
-                tool.invoke(dict(tool_call.input)), timeout=timeout
-            )
-            ms = elapsed()
-
-            if result.is_error:
-                error_class = result.error_type or "runtime_error"
-                error_message = result.content
-            else:
+            result = await asyncio.wait_for(tool.invoke(dict(tool_call.input)), timeout=timeout)
+        except RateLimitedError as exc:
+            error_class, error_message = "rate_limited", str(exc)
+        except TimeoutError:
+            error_class, error_message = "timeout", f"tool timed out after {timeout}s"
+        except Exception as exc:
+            error_class, error_message = "runtime_error", str(exc)
+            if isinstance(exc, OSError) and getattr(exc, "winerror", None) in _WINDOWS_LOCK_ERRORS:
+                error_class = "temporary_lock"
+        else:
+            if not result.is_error:
                 await bus.publish(
                     ToolCallFinishedEvent(
                         run_id=run_id,
                         tool_use_id=tool_call.id,
                         tool_name=tool_call.name,
-                        elapsed_ms=ms,
+                        elapsed_ms=elapsed(),
                         output=result.content,
                         ts=_now(),
                     )
                 )
                 return result
+            error_class, error_message = result.error_type or "runtime_error", result.content
 
-        except RateLimitedError as exc:
-            error_class = "rate_limited"
-            error_message = str(exc)
-        except TimeoutError:
-            return await _fail(
-                bus, run_id, tool_call,
-                "timeout", f"tool timed out after {timeout}s", elapsed(),
-                attempt=attempt,
-            )
-        except Exception as exc:
-            error_class = "runtime_error"
-            error_message = str(exc)
+        if tool_call.name in _MUTATING_TOOLS:
+            error_message = f"{error_message} {_CHECK_STATE}"
 
-        assert error_class is not None and error_message is not None
-        ms = elapsed()
-
-        if error_class in _RETRYABLE and attempt <= _MAX_RETRIES:
-            await bus.publish(
-                ToolCallFailedEvent(
-                    run_id=run_id,
-                    tool_use_id=tool_call.id,
-                    tool_name=tool_call.name,
-                    error_class=error_class,
-                    error_message=error_message,
-                    elapsed_ms=ms,
-                    attempt=attempt,
-                    ts=_now(),
-                )
-            )
-            await asyncio.sleep(_RETRY_BASE_S * (2 ** (attempt - 1)))
-            continue
-
-        return await _fail(
-            bus, run_id, tool_call,
-            error_class, error_message, ms,
-            attempt=attempt,
+        failure = await _fail(
+            bus, run_id, tool_call, error_class, error_message, elapsed(), attempt=attempt,
         )
+        if attempt != 1 or tool_call.name not in _READ_ONLY_TOOLS or error_class != "temporary_lock":
+            return failure
+        await asyncio.sleep(_RETRY_DELAY_S)
 
-    # unreachable, but keeps mypy happy
-    return ToolResult(content="internal error", is_error=True, error_type="runtime_error")
+    raise AssertionError("unreachable retry state")
