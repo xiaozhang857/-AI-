@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from kama_claude.core.memory.revisions import MemoryDraft, MemoryRevision
 from kama_claude.core.session.model import Session
 
 _SCHEMA = """
@@ -36,6 +37,13 @@ CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES turns(run_id),
     content TEXT NOT NULL, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS memory_revisions (
+    id INTEGER PRIMARY KEY, key TEXT NOT NULL, content TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id), run_id TEXT NOT NULL REFERENCES turns(run_id),
+    evidence TEXT NOT NULL, source_run_id TEXT NOT NULL REFERENCES turns(run_id),
+    replaces_id INTEGER REFERENCES memory_revisions(id), created_at TEXT NOT NULL,
+    UNIQUE (run_id, key)
+);
 CREATE TABLE IF NOT EXISTS compaction_checkpoints (
     id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
     covered_turn_ids_json TEXT NOT NULL, summary TEXT NOT NULL,
@@ -59,6 +67,8 @@ class Turn:
     order: int
     messages: list[dict[str, Any]]
     notes: list[str]
+    depth: int = 0
+    revisions: list[MemoryRevision] = field(default_factory=list)
 
 
 @dataclass
@@ -66,6 +76,23 @@ class ChatView:
     session_id: str
     turns: list[Turn] = field(default_factory=list)
     export_signature: tuple[int, int] | None = None
+    temporary_memory: dict[str, str] = field(default_factory=dict)
+
+    def effective_memory(self) -> dict[str, MemoryRevision]:
+        effective: dict[str, MemoryRevision] = {}
+        for turn in sorted(self.turns, key=lambda item: (-item.depth, item.order)):
+            for revision in turn.revisions:
+                effective[revision.key] = revision
+        return effective
+
+    def user_inputs(self) -> dict[str, str]:
+        return {
+            turn.run_id: turn.messages[0]["content"]
+            for turn in self.turns
+            if turn.messages
+            and turn.messages[0]["role"] == "user"
+            and isinstance(turn.messages[0]["content"], str)
+        }
 
     @property
     def turn_ids(self) -> list[str]:
@@ -190,18 +217,20 @@ class SessionStore:
             connection.execute(
                 """
                 CREATE TEMP TABLE selected AS
-                WITH RECURSIVE chain(id, parent_id) AS (
-                    SELECT id, parent_id FROM sessions WHERE id = ?
-                    UNION ALL SELECT s.id, s.parent_id
+                WITH RECURSIVE chain(id, parent_id, depth) AS (
+                    SELECT id, parent_id, 0 FROM sessions WHERE id = ?
+                    UNION ALL SELECT s.id, s.parent_id, c.depth + 1
                     FROM sessions s JOIN chain c ON s.id = c.parent_id WHERE ?
                 )
-                SELECT t.run_id, t.session_id, t.commit_order FROM turns t
+                SELECT t.run_id, t.session_id, t.commit_order, c.depth FROM turns t
                 JOIN chain c ON c.id = t.session_id WHERE t.commit_order > ?
             """,
                 (sid, ancestors, after),
             )
             turns = {
-                row["run_id"]: Turn(row["run_id"], row["session_id"], row["commit_order"], [], [])
+                row["run_id"]: Turn(
+                    row["run_id"], row["session_id"], row["commit_order"], [], [], row["depth"]
+                )
                 for row in connection.execute("SELECT * FROM selected ORDER BY commit_order")
             }
             for row in connection.execute("""
@@ -219,6 +248,12 @@ class SessionStore:
                 SELECT n.run_id, n.content FROM notes n JOIN selected s USING (run_id) ORDER BY n.id
             """):
                 turns[row["run_id"]].notes.append(row["content"])
+            for row in connection.execute("""
+                SELECT r.id, r.key, r.content, r.session_id, r.run_id,
+                       r.evidence, r.source_run_id, r.replaces_id
+                FROM memory_revisions r JOIN selected s USING (run_id) ORDER BY r.id
+            """):
+                turns[row["run_id"]].revisions.append(MemoryRevision(**dict(row)))
         return list(turns.values())
 
     def load_chat_view(self, sid: str) -> ChatView:
@@ -264,10 +299,22 @@ class SessionStore:
             )
 
     def finish(
-        self, sid: str, run_id: str, messages: list[dict[str, Any]], *, interrupted: bool = False
+        self,
+        sid: str,
+        run_id: str,
+        messages: list[dict[str, Any]],
+        *,
+        interrupted: bool = False,
+        memory_drafts: tuple[MemoryDraft, ...] = (),
     ) -> None:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            active = connection.execute(
+                "SELECT 1 FROM turns WHERE run_id=? AND session_id=? AND status='active'",
+                (run_id, sid),
+            ).fetchone()
+            if active is None:
+                raise SessionError("No active turn to finish.")
             self._insert_messages(connection, run_id, messages, 1)
             order = None
             if not interrupted:
@@ -278,6 +325,24 @@ class SessionStore:
                 "UPDATE turns SET status=?, completed_at=?, commit_order=? WHERE run_id=?",
                 ("interrupted" if interrupted else "complete", now(), order, run_id),
             )
+            if not interrupted:
+                connection.executemany(
+                    "INSERT INTO memory_revisions(key,content,session_id,run_id,evidence,"
+                    "source_run_id,replaces_id,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                    [
+                        (
+                            draft.key,
+                            draft.content,
+                            sid,
+                            run_id,
+                            draft.evidence,
+                            draft.source_run_id,
+                            draft.replaces_id,
+                            now(),
+                        )
+                        for draft in memory_drafts
+                    ],
+                )
             connection.execute(
                 "UPDATE sessions SET status=CASE WHEN mode='one_shot' THEN 'closed' "
                 "ELSE 'waiting_for_input' END, updated_at=? WHERE id=?",

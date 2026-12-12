@@ -13,3 +13,5 @@
 会话及分支事件写入 `traces/trace.jsonl` 的 event 层。分支事件 `session.branched` 包含 session_id、parent_id 和 ts。追踪还保留 llm 层记录，旧 IPC 追踪可使用 trace 命令读取已存在的文件。
 
 工具只在 read_file 或 list_dir 遇到 Windows 文件共享或锁定冲突时自动重试一次。此时 tool.call_failed 的 error_class 为 temporary_lock，attempt 从 1 递增到 2。写文件、保存笔记和 PowerShell 失败直接返回，操作可能已经产生部分结果。
+
+memory.decision 记录候选的主题键、所属会话、运行、来源轮次和确认结果。persist 表示用户同意写入，最终记忆在该轮成功提交后才会进入 memory_revisions。temporary 表示仅当前任务使用，keep 表示保留已有规则。

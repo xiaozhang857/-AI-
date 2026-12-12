@@ -16,6 +16,7 @@ from kama_claude.core.bus.events import (
 from kama_claude.core.compact.compactor import Compactor
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.base import LLMProvider
+from kama_claude.core.memory.revisions import MemoryConfirmation, MemoryRun
 from kama_claude.core.runner import AgentRunner, RunOutcome
 from kama_claude.core.runs import new_run_id
 from kama_claude.core.session.model import Session, SessionMode
@@ -31,11 +32,13 @@ class SessionManager:
         runner_factory: Callable[[], AgentRunner],
         bus: EventBus,
         provider: LLMProvider,
+        confirm_memory: MemoryConfirmation | None = None,
     ) -> None:
         self.store = store
         self._runner_factory = runner_factory
         self._bus = bus
         self._provider = provider
+        self._confirm_memory = confirm_memory
 
     async def create(
         self, mode: SessionMode, title: str = "", parent_id: str | None = None
@@ -95,6 +98,13 @@ class SessionManager:
                 ]
             run_id = new_run_id()
             self.store.begin(view, run_id, content, checkpoint[0] if checkpoint else None)
+            memory = MemoryRun(
+                session_id=sid,
+                existing=view.effective_memory(),
+                user_inputs={**view.user_inputs(), run_id: content},
+                temporary=view.temporary_memory,
+                confirm=self._confirm_memory,
+            )
             try:
                 if session.status in {"waiting_for_input", "closed"}:
                     await self._bus.publish(SessionResumedEvent(session_id=sid, ts=now()))
@@ -111,14 +121,21 @@ class SessionManager:
                     session=session,
                     store=self.store,
                     history=[*history, {"role": "user", "content": content}],
+                    memory=memory,
                     notes=view.notes(),
                 )
             except (Exception, asyncio.CancelledError):
                 self.store.finish(sid, run_id, [], interrupted=True)
                 raise
             self.store.finish(
-                sid, run_id, result.messages, interrupted=result.reason == "cancelled"
+                sid,
+                run_id,
+                result.messages,
+                interrupted=result.reason == "cancelled",
+                memory_drafts=tuple(memory.pending.values()) if result.status == "success" else (),
             )
+            if result.status == "success":
+                view.temporary_memory = memory.temporary
             self.store.refresh_local(view)
             if result.compaction is not None and result.status == "success":
                 summary, offset = result.compaction

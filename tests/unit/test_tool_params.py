@@ -95,7 +95,13 @@ def test_list_dir_params_max_depth_exceeded() -> None:
 # 功能：验证 NoteSaveParams 接受合法 content 字符串
 # 设计：最小合法输入，断言 content 原样保留
 def test_note_save_params_valid() -> None:
-    p = NoteSaveParams.model_validate({"content": "Python 3.12"})
+    p = NoteSaveParams.model_validate(
+        {
+            "key": "project.python.version",
+            "content": "Python 3.12",
+            "evidence": "Remember to use Python 3.12.",
+        }
+    )
     assert p.content == "Python 3.12"
 
 
@@ -103,4 +109,4 @@ def test_note_save_params_valid() -> None:
 # 设计：传空字典触发 required 字段缺失，覆盖空调用场景
 def test_note_save_params_missing_content() -> None:
     with pytest.raises(ValidationError):
-        NoteSaveParams.model_validate({})
+        NoteSaveParams.model_validate({"key": "python.version", "evidence": "Keep 3.12."})

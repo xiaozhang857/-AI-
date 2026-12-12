@@ -90,3 +90,12 @@ uv run pytest -q
 ## 许可证
 
 本项目基于 KamaClaude 重构，保留原项目的版权声明和 MIT 许可证。 [上游项目](https://github.com/youngyangyang04/KamaClaude) · [LICENSE](LICENSE)
+
+## 长期记忆
+
+Agent 可通过 note_save 提交主题键、规则正文以及完整用户原话。已存在的同一规则会去重，新键和不同值需在终端确认。提示会列出旧规则、候选和依据。选择保存后，长期记忆随成功轮次写入 SQLite 的 memory_revisions 表。没有确认、确认超时或本轮失败均不会保存候选。
+
+- /memory 查看当前生效的规则、所属分支和来源。
+- /memory show <key> 查看该键的可见版本历史。
+- /memory legacy 查看旧笔记。旧笔记保留在数据库中，默认不自动注入模型。
+- /memory end-task 清除当前任务的临时记忆。切换或退出会话也会清除临时记忆。

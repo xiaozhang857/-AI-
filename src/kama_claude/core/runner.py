@@ -18,6 +18,7 @@ from kama_claude.core.llm.base import LLMProvider
 from kama_claude.core.llm.provider import AnthropicProvider
 from kama_claude.core.loop import AgentLoop
 from kama_claude.core.memory.loader import load_context_file
+from kama_claude.core.memory.revisions import MemoryRun
 from kama_claude.core.permissions.manager import PermissionManager
 from kama_claude.core.runs import RUNS_DIR, new_run_id
 from kama_claude.core.session.model import Session
@@ -72,17 +73,17 @@ class AgentRunner:
     def _build_registry(
         self,
         *,
-        session: Session | None = None,
-        store: SessionStore | None = None,
-        run_id: str | None = None,
+        memory: MemoryRun | None = None,
+        bus: EventBus,
+        run_id: str,
     ) -> ToolRegistry:
         registry = ToolRegistry()
         registry.register(ReadFileTool())
         registry.register(PowerShellTool())
         registry.register(WriteFileTool())
         registry.register(ListDirTool())
-        if session is not None and store is not None and run_id is not None:
-            registry.register(NoteSaveTool(store, session.id, run_id))
+        if memory is not None:
+            registry.register(NoteSaveTool(memory, bus, run_id))
         return registry
 
     # 执行一次完整的 agent run（委托给 run_and_capture，忽略返回值）
@@ -99,6 +100,7 @@ class AgentRunner:
         store: SessionStore | None = None,
         history: list[dict[str, Any]] | None = None,
         notes: str = "",
+        memory: MemoryRun | None = None,
     ) -> RunOutcome:
         run_id = run_id or new_run_id()
         if session is not None and store is not None:
@@ -109,6 +111,12 @@ class AgentRunner:
 
         global_ctx = load_context_file(Path("~/.kama/context.md").expanduser())
         project_ctx = load_context_file(Path(".kama/context.md"))
+        if memory is not None:
+            memory.reference_texts = (
+                ("用户上下文", global_ctx),
+                ("项目上下文", project_ctx),
+                ("旧笔记", notes),
+            )
 
         bus = self._bus if self._bus is not None else EventBus()
         for h in self._extra_handlers:
@@ -124,6 +132,7 @@ class AgentRunner:
                 keep=self._config.compaction.tool_result_keep,
             ),
             session_notes=notes,
+            memory_notes=memory.notes if memory is not None else None,
             global_context=global_ctx,
             project_context=project_ctx,
         )
@@ -133,8 +142,8 @@ class AgentRunner:
             await bus.publish(RunStartedEvent(run_id=run_id, goal=goal, ts=_now()))
 
             registry = self._build_registry(
-                session=session,
-                store=store,
+                memory=memory,
+                bus=bus,
                 run_id=run_id,
             )
 

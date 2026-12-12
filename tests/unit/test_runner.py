@@ -123,7 +123,8 @@ async def test_run_started_event_published(tmp_path: Path) -> None:
 async def test_run_finished_event_published_on_success(tmp_path: Path) -> None:
     events = await _run(tmp_path=tmp_path)
     finished = next(
-        (e for e in events if e.type == "run.finished"), None  # type: ignore[attr-defined]
+        (e for e in events if e.type == "run.finished"),
+        None,  # type: ignore[attr-defined]
     )
     assert finished is not None
     assert finished.status == "success"  # type: ignore[attr-defined]
@@ -253,8 +254,12 @@ async def test_session_history_and_notes_injected(tmp_path: Path) -> None:
     runner = AgentRunner(_config(), provider=provider, runs_dir=tmp_path / "runs")
 
     await runner.run_and_capture(
-        "remember python", run_id="run-new", session=session, store=store,
-        history=view.messages(), notes=view.notes(),
+        "remember python",
+        run_id="run-new",
+        session=session,
+        store=store,
+        history=view.messages(),
+        notes=view.notes(),
     )
 
     assert provider.messages == [{"role": "user", "content": "remember python"}]
@@ -262,61 +267,3 @@ async def test_session_history_and_notes_injected(tmp_path: Path) -> None:
     assert "Python 3.12" in provider.system
     assert (store.runs_dir("sess-1") / "run-new" / "events.jsonl").exists()
     assert not (tmp_path / "runs" / "run-new").exists()
-
-
-# 功能：验证 session run 中注册了 note_save，工具调用会写入 notes.md
-# 设计：mock provider 第一步请求 note_save、第二步 end_turn，覆盖 runner→registry→tool invocation 的完整路径
-async def test_session_registers_note_save_tool(tmp_path: Path) -> None:
-    from kama_claude.core.session.model import Session
-    from kama_claude.core.session.store import SessionStore
-
-    class _NoteProvider:
-        # 初始化调用计数器，用于返回两步响应
-        def __init__(self) -> None:
-            self.calls = 0
-
-        # 第一步请求 note_save，第二步返回 end_turn
-        async def chat(
-            self,
-            messages: list[dict[str, object]],
-            tool_schemas: list[dict[str, object]],
-            bus: EventBus,
-            run_id: str,
-            *,
-            step: int = 0,
-            system: str | None = None,
-        ) -> LlmResponse:
-            self.calls += 1
-            if self.calls == 1:
-                return LlmResponse(
-                    stop_reason="tool_use",
-                    tool_calls=[
-                        ToolCallBlock(
-                            id="note-1",
-                            name="note_save",
-                            input={"content": "Use Python 3.12"},
-                        )
-                    ],
-                )
-            return LlmResponse(stop_reason="end_turn", text="noted")
-
-    store = SessionStore(tmp_path / "sessions")
-    session = Session(
-        id="sess-1",
-        mode="chat",
-        status="active",
-        title="",
-        created_at="t",
-        updated_at="t",
-    )
-    store.create(session)
-    view = store.load_chat_view(session.id)
-    store.begin(view, "run-1", "remember", None)
-
-    runner = AgentRunner(_config(max_steps=3), provider=_NoteProvider(), runs_dir=tmp_path)
-    outcome = await runner.run_and_capture(
-        "remember", run_id="run-1", session=session, store=store,
-    )
-    store.finish(session.id, "run-1", outcome.messages)
-
-    assert "Use Python 3.12" in store.load_chat_view("sess-1").notes()

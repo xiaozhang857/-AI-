@@ -10,7 +10,7 @@ import kama_claude.core.tools.invocation as invocation
 from kama_claude.core.bus.events import ToolCallFailedEvent
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import ToolCallBlock
-from kama_claude.core.session.store import SessionStore
+from kama_claude.core.memory.revisions import MemoryRun
 from kama_claude.core.tools.base import BaseTool, ToolResult
 from kama_claude.core.tools.builtin.list_dir import ListDirTool
 from kama_claude.core.tools.builtin.note_save import NoteSaveTool
@@ -114,18 +114,23 @@ async def test_write_failure_is_not_retried(
 
 
 async def test_note_failure_is_not_retried(tmp_path: Path) -> None:
-    store = Mock(spec=SessionStore)
+    memory = Mock(spec=MemoryRun)
     path = tmp_path / "note.txt"
 
-    def partial_save(sid: str, content: str, run_id: str) -> None:
+    async def partial_save(key: str, content: str, evidence: str) -> None:
         with path.open("a", encoding="utf-8") as stream:
             stream.write(content)
         raise RuntimeError("failed after writing")
 
-    store.append_note.side_effect = partial_save
-    result, failures = await execute(NoteSaveTool(store, "sess", "r"), content="saved")
+    memory.propose.side_effect = partial_save
+    result, failures = await execute(
+        NoteSaveTool(memory, EventBus(), "r"),
+        key="rule.test",
+        content="saved",
+        evidence="Remember this.",
+    )
     assert result.is_error
-    store.append_note.assert_called_once_with("sess", "saved", "r")
+    memory.propose.assert_awaited_once_with("rule.test", "saved", "Remember this.")
     assert path.read_text(encoding="utf-8") == "saved"
     assert [event.attempt for event in failures] == [1]
 

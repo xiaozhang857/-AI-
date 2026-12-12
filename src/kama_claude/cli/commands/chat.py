@@ -5,16 +5,17 @@ import msvcrt
 import sys
 import threading
 from contextlib import suppress
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.llm.base import LLMProvider
+from kama_claude.core.memory.revisions import MemoryReview
 from kama_claude.core.permissions.manager import PermissionManager
 from kama_claude.core.runtime import open_runtime
 from kama_claude.core.session.model import Session
-from kama_claude.core.session.store import SessionError, SessionStore
+from kama_claude.core.session.store import ChatView, SessionError, SessionStore
 
 _DECISIONS = {"y": "allow_once", "a": "always_allow", "n": "deny_once", "d": "always_deny"}
 
@@ -65,6 +66,44 @@ class Terminal:
 
     async def _read_approval(self) -> str:
         prompt = "[approval] y=allow once, a=always allow, n=deny once, d=always deny: "
+        return await self._read_choice(prompt)
+
+    async def confirm_memory(self, review: MemoryReview) -> Literal["keep", "persist", "temporary"]:
+        self.newline()
+        draft = review.draft
+        print(f"[memory] 确认 {draft.key} · 当前分支 {review.session_id}")
+        if review.previous is not None:
+            previous = review.previous
+            source = getattr(previous, "session_id", review.session_id)
+            print(f"已有规则（{source}）")
+            print(previous.content)
+        elif review.rules:
+            print("新主题。请核对已有规则，避免为同一约定重复建键。")
+            for rule in review.rules:
+                print(f"  {rule.key}  {rule.content} [{rule.session_id}]")
+        if review.references:
+            print("可能相关的现有约定，请一并核对")
+            for reference in review.references:
+                print(reference)
+        print("候选规则")
+        print(draft.content)
+        print("用户原话")
+        print(draft.evidence)
+        print("  1. 保留现有记忆  2. 保存到当前分支  3. 仅用于当前任务", flush=True)
+        while True:
+            try:
+                answer = (await self._read_choice("[memory decision] ")).strip()
+            except EOFError:
+                return "keep"
+            if answer == "1":
+                return "keep"
+            if answer == "2":
+                return "persist"
+            if answer == "3":
+                return "temporary"
+            print("请输入 1、2 或 3。", flush=True)
+
+    async def _read_choice(self, prompt: str) -> str:
         if not sys.stdin.isatty():
             line = await self._read_piped(prompt)
             if not line:
@@ -167,11 +206,51 @@ def _select_session(store: SessionStore) -> str | None:
         print("无效选择，请输入列表中的编号或 session ID。")
 
 
+def _show_memory(view: ChatView, argument: str) -> None:
+    command, _, key = argument.partition(" ")
+    if command == "legacy":
+        print(view.notes() or "没有旧笔记。")
+    elif command == "end-task":
+        view.temporary_memory.clear()
+        print("当前任务的临时记忆已清除。")
+    elif command == "show" and key:
+        for turn in view.turns:
+            for item in turn.revisions:
+                if item.key == key:
+                    print(f"#{item.id} {item.content} [{item.session_id}/{item.run_id}]")
+                    print(f"   原话 [{item.source_run_id}] {item.evidence}")
+        _show_effective_memory(view, key)
+    elif not command:
+        _show_effective_memory(view)
+    else:
+        print("用法：/memory [show <key> | legacy | end-task]")
+
+
+def _show_effective_memory(view: ChatView, only: str | None = None) -> None:
+    entries = view.effective_memory()
+    keys = sorted(set(entries) | set(view.temporary_memory))
+    if only is not None:
+        keys = [only] if only in keys else []
+    if not keys:
+        print("没有有效记忆。")
+    for key in keys:
+        if key in view.temporary_memory:
+            print(f"{key}  {view.temporary_memory[key]} [仅当前任务]")
+        else:
+            item = entries[key]
+            print(f"{key}  {item.content} [{item.session_id}/{item.run_id}]")
+
+
 async def chat(
     config: KamaConfig, resume: str | None = None, *, provider: LLMProvider | None = None
 ) -> int:
     terminal = Terminal()
-    async with open_runtime(config, terminal.handle, provider=provider) as (sessions, permissions):
+    async with open_runtime(
+        config,
+        terminal.handle,
+        provider=provider,
+        confirm_memory=terminal.confirm_memory,
+    ) as (sessions, permissions):
         terminal.permissions = permissions
         try:
             selected = resume if resume is not None else _select_session(sessions.store)
@@ -179,7 +258,7 @@ async def chat(
             return 0
         sid = selected or (await sessions.create("chat")).id
         view = sessions.enter(sid)
-        print(f"[session: {sid}]  /fork  /tree  /switch  /history  /compact  /exit")
+        print(f"[session: {sid}]  /fork  /tree  /switch  /history  /memory  /compact  /exit")
         print(f"[data: {sessions.store.root}]")
         try:
             while True:
@@ -215,6 +294,8 @@ async def chat(
                                     f"[{turn.session_id}/{turn.run_id}] {row['role']}: "
                                     f"{row['content']}"
                                 )
+                    elif command == "/memory":
+                        _show_memory(view, argument)
                     elif command == "/compact":
                         await sessions.compact(view, argument)
                         print("[context compacted]")

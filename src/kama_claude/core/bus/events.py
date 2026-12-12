@@ -187,6 +187,16 @@ class SessionBranchedEvent(BaseModel):
 
 
 # 根据 type 字段决定事件类型的判别联合
+class MemoryDecisionEvent(BaseModel):
+    type: Literal["memory.decision"] = "memory.decision"
+    run_id: str
+    session_id: str
+    key: str
+    decision: str
+    source_run_id: str | None
+    ts: str
+
+
 Event = Annotated[
     CoreStartedEvent
     | RunStartedEvent
@@ -202,6 +212,7 @@ Event = Annotated[
     | LogLineEvent
     | SessionCreatedEvent
     | SessionBranchedEvent
+    | MemoryDecisionEvent
     | SessionMessageReceivedEvent
     | SessionWaitingForInputEvent
     | SessionResumedEvent

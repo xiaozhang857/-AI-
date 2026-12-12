@@ -24,7 +24,12 @@ class StdoutPrinter(Terminal):
 
 async def run(goal: str, config: KamaConfig, *, provider: LLMProvider | None = None) -> int:
     terminal = StdoutPrinter()
-    async with open_runtime(config, terminal.handle, provider=provider) as (sessions, permissions):
+    async with open_runtime(
+        config,
+        terminal.handle,
+        provider=provider,
+        confirm_memory=terminal.confirm_memory,
+    ) as (sessions, permissions):
         terminal.permissions = permissions
         session = await sessions.create("one_shot", goal[:40])
         try:

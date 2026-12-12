@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,6 +12,7 @@ class ExecutionContext:
     max_steps: int
     prefill_messages: list[dict[str, Any]] = field(default_factory=list)
     session_notes: str = ""
+    memory_notes: Callable[[], str] | None = None
     global_context: str = ""
     project_context: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
@@ -35,11 +37,12 @@ class ExecutionContext:
             parts.append("\n\n## Global Context\n" + self.global_context.strip())
         if self.project_context.strip():
             parts.append("\n\n## Project Context\n" + self.project_context.strip())
-        if self.session_notes.strip():
+        notes = self.memory_notes() if self.memory_notes is not None else self.session_notes
+        if notes.strip():
             parts.append(
                 "\n\n## Session Notes\n"
-                + self.session_notes.strip()
-                + "\n\nRemember important durable facts by calling note_save."
+                + notes.strip()
+                + "\n\nUse note_save only to propose explicit, durable user rules."
             )
         return "".join(parts)
 
@@ -50,9 +53,7 @@ class ExecutionContext:
         self.generated_messages.append(message)
 
     # 将工具调用结果追加为 user 消息；同一步的多个结果共享同一条消息
-    def add_tool_result(
-        self, tool_use_id: str, content: str, is_error: bool = False
-    ) -> None:
+    def add_tool_result(self, tool_use_id: str, content: str, is_error: bool = False) -> None:
         block: dict[str, Any] = {
             "type": "tool_result",
             "tool_use_id": tool_use_id,
